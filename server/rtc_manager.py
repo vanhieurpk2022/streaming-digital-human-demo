@@ -2,6 +2,7 @@
 #  WebRTC Connection Management + RTC Audio/Video Reception
 ###############################################################################
 
+import os
 import json
 import asyncio
 import random
@@ -9,11 +10,14 @@ import copy
 from typing import Dict, Optional
 import queue
 
+from dotenv import load_dotenv
 from aiohttp import web
 from aiortc import RTCPeerConnection, RTCSessionDescription, RTCIceServer, RTCConfiguration
 from aiortc.rtcrtpsender import RTCRtpSender
 
 from utils.logger import logger
+
+load_dotenv()
 
 
 # def _rand_session_id(n: int = 6) -> int:
@@ -23,6 +27,63 @@ from utils.logger import logger
 
 from server.session_manager import session_manager
 from server.session_manager import MaxSessionError
+
+def build_ice_servers_spec(stun_url: str = "") -> list[dict]:
+    """Build WebRTC iceServers list (JSON-serializable) from STUN + optional TURN env vars.
+
+    Supported env vars:
+      - TURN_URLS: comma-separated STUN/TURN URLs (e.g. 'turn:global.relay.metered.ca:80,turn:global.relay.metered.ca:443?transport=tcp')
+      - TURN_USERNAME / TURN_CREDENTIAL: credentials for TURN servers
+      - ICE_SERVERS_JSON: optional full JSON array overriding TURN_* (e.g. copied directly from Metered.ca)
+    """
+    servers: list[dict] = []
+    if stun_url:
+        servers.append({"urls": [stun_url]})
+    if "stun:stun.l.google.com:19302" not in (stun_url or ""):
+        servers.append({"urls": ["stun:stun.l.google.com:19302"]})
+
+    raw_json = (os.getenv("ICE_SERVERS_JSON") or "").strip()
+    if raw_json:
+        try:
+            parsed = json.loads(raw_json)
+            if isinstance(parsed, list):
+                for item in parsed:
+                    if isinstance(item, dict) and item.get("urls"):
+                        servers.append(item)
+                return servers
+        except Exception as e:
+            logger.warning(f"Invalid ICE_SERVERS_JSON ignored: {e}")
+
+    turn_urls_raw = (os.getenv("TURN_URLS") or os.getenv("TURN_URL") or "").strip()
+    if turn_urls_raw:
+        urls = [u.strip() for u in turn_urls_raw.split(",") if u.strip()]
+        username = (os.getenv("TURN_USERNAME") or "").strip()
+        credential = (os.getenv("TURN_CREDENTIAL") or "").strip()
+        if urls:
+            entry: dict = {"urls": urls}
+            if username:
+                entry["username"] = username
+            if credential:
+                entry["credential"] = credential
+            servers.append(entry)
+
+    return servers
+
+
+def build_aiortc_ice_servers(stun_url: str = "") -> list[RTCIceServer]:
+    """Convert iceServers spec into aiortc RTCIceServer objects."""
+    result: list[RTCIceServer] = []
+    for item in build_ice_servers_spec(stun_url):
+        urls = item.get("urls")
+        if not urls:
+            continue
+        result.append(RTCIceServer(
+            urls=urls,
+            username=item.get("username"),
+            credential=item.get("credential"),
+        ))
+    return result
+
 
 class RTCManager:
     """
@@ -41,8 +102,7 @@ class RTCManager:
 
     async def _create_pc_and_answer(self, avatar_session, sessionid, offer):
         """Create PeerConnection, add tracks, exchange SDP, and return answered pc"""
-        # Pass empty list when stun is empty (disable STUN), otherwise use specified STUN
-        ice_servers = [RTCIceServer(urls=self.opt.stun)] if self.opt.stun else []
+        ice_servers = build_aiortc_ice_servers(getattr(self.opt, "stun", ""))
         pc = RTCPeerConnection(
             configuration=RTCConfiguration(iceServers=ice_servers)
         )

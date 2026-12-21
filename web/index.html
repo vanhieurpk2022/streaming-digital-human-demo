@@ -360,12 +360,21 @@ function negotiate() {
     });
 }
 
-function start() {
+async function start() {
     document.getElementById('offerError').style.display = 'none';
     clearSubtitles();
-    const config = { sdpSemantics: 'unified-plan' };
-    if (document.getElementById('use-stun')?.checked) {
-        config.iceServers = [{ urls: 'stun:stun.l.google.com:19302' }];
+    const config = {
+        sdpSemantics: 'unified-plan',
+        iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
+    };
+    try {
+        const iceRes = await fetch('/api/ice-servers');
+        const iceData = await iceRes.json();
+        if (iceData && iceData.code === 0 && Array.isArray(iceData.data?.iceServers) && iceData.data.iceServers.length) {
+            config.iceServers = iceData.data.iceServers;
+        }
+    } catch (e) {
+        console.warn('Could not load /api/ice-servers, using default STUN:', e);
     }
     pc = new RTCPeerConnection(config);
     pc.addEventListener('track', evt => {
