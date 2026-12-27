@@ -55,6 +55,20 @@ def init_db(db_path):
                 UNIQUE(avatar_id, tag),
                 UNIQUE(avatar_id, audiotype)
             );
+            CREATE TABLE IF NOT EXISTS products (
+                code             TEXT PRIMARY KEY,
+                name             TEXT NOT NULL,
+                brand            TEXT DEFAULT '',
+                price            INTEGER DEFAULT 0,
+                price_display    TEXT DEFAULT '',
+                description      TEXT DEFAULT '',
+                base_script      TEXT DEFAULT '',
+                action_audiotype INTEGER DEFAULT 4,
+                sort_order       INTEGER DEFAULT 0,
+                is_active        INTEGER DEFAULT 1,
+                created_at       TEXT,
+                updated_at       TEXT
+            );
             """
         )
         # Lightweight migration for existing databases without voice_text column
@@ -64,6 +78,13 @@ def init_db(db_path):
         conn.commit()
     finally:
         conn.close()
+
+    # Seed sample products once when the products table is empty
+    try:
+        seed_default_products(db_path)
+    except Exception as e:
+        logger.warning(f"Failed to seed default products: {e}")
+
     logger.info(f"admin db initialized: {db_path}")
 
 
@@ -243,5 +264,231 @@ def delete_avatar_action(avatar_id, tag, db_path=None):
         conn.execute("DELETE FROM avatar_actions WHERE id=?", (row["id"],))
         conn.commit()
         return dict(row)
+    finally:
+        conn.close()
+
+
+# ─── Product Store (Commercial Livestream Catalog) ─────────────────────────
+
+def _format_vnd(price: int) -> str:
+    if not price or price <= 0:
+        return ""
+    return f"{int(price):,}".replace(",", ".") + "đ"
+
+
+def _build_default_script(code: str, name: str, brand: str, price_display: str, description: str) -> str:
+    parts = [f"Mã {code} là {name}"]
+    if brand:
+        parts.append(f"của nhãn hàng {brand}")
+    if description:
+        parts.append(description.rstrip("."))
+    if price_display:
+        parts.append(f"giá ưu đãi hôm nay chỉ {price_display}")
+    body = ", ".join(parts) + "."
+    return f"{body} Anh chị ưng mẫu này bình luận ngay mã {code} để shop giữ hàng nhé!"
+
+
+def _row_to_product(row) -> dict:
+    d = dict(row)
+    d["is_active"] = bool(d.get("is_active", 1))
+    return d
+
+
+def is_db_initialized() -> bool:
+    return bool(_db_path)
+
+
+def seed_default_products(db_path=None):
+    """Populate default sample products when the products table is completely empty."""
+    conn = _connect(db_path)
+    try:
+        count = conn.execute("SELECT COUNT(*) FROM products").fetchone()[0]
+        if count > 0:
+            return 0
+    finally:
+        conn.close()
+
+    from products import SAMPLE_PRODUCTS
+    inserted = bulk_upsert_products(SAMPLE_PRODUCTS, replace_all=False, db_path=db_path)
+    logger.info(f"Seeded {len(inserted)} sample products into admin db")
+    return len(inserted)
+
+
+def list_products(active_only: bool = True, db_path=None) -> list[dict]:
+    """Return stored products ordered by sort_order ASC, code ASC."""
+    if not _db_path and not db_path:
+        return []
+    conn = _connect(db_path)
+    try:
+        sql = (
+            "SELECT code, name, brand, price, price_display, description, base_script, "
+            "action_audiotype, sort_order, is_active, created_at, updated_at FROM products "
+        )
+        if active_only:
+            sql += "WHERE is_active=1 "
+        sql += "ORDER BY sort_order ASC, code ASC"
+        rows = conn.execute(sql).fetchall()
+        return [_row_to_product(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def get_product(code: str, db_path=None):
+    """Return a single product by code or None."""
+    if not _db_path and not db_path:
+        return None
+    target = str(code or "").strip()
+    if not target:
+        return None
+    conn = _connect(db_path)
+    try:
+        row = conn.execute(
+            "SELECT code, name, brand, price, price_display, description, base_script, "
+            "action_audiotype, sort_order, is_active, created_at, updated_at "
+            "FROM products WHERE code=?",
+            (target,),
+        ).fetchone()
+        return _row_to_product(row) if row else None
+    finally:
+        conn.close()
+
+
+def _next_product_code(conn) -> str:
+    rows = conn.execute("SELECT code FROM products").fetchall()
+    max_num = 0
+    for r in rows:
+        c = str(r["code"]).strip()
+        if c.isdigit():
+            max_num = max(max_num, int(c))
+    return str(max_num + 1).zfill(3)
+
+
+def upsert_product(item: dict, db_path=None) -> dict:
+    """Insert or update a product record and return the stored dictionary."""
+    if not isinstance(item, dict):
+        raise ValueError("Product payload must be a JSON object")
+
+    conn = _connect(db_path)
+    try:
+        raw_code = str(item.get("code") or "").strip()
+        code = raw_code if raw_code else _next_product_code(conn)
+        existing = conn.execute("SELECT * FROM products WHERE code=?", (code,)).fetchone()
+
+        name = str(item.get("name") if item.get("name") is not None else (existing["name"] if existing else "")).strip()
+        if not name:
+            raise ValueError(f"Product name is required (code={code})")
+
+        brand = str(item.get("brand") if item.get("brand") is not None else (existing["brand"] if existing else "")).strip()
+        raw_price = item.get("price")
+        if raw_price is None or raw_price == "":
+            price = int(existing["price"]) if existing else 0
+        else:
+            price = int(float(str(raw_price).replace(".", "").replace(",", "").replace("đ", "").replace("VND", "").strip()))
+
+        raw_pd = item.get("price_display")
+        if raw_pd is not None and str(raw_pd).strip():
+            price_display = str(raw_pd).strip()
+        elif price > 0:
+            price_display = _format_vnd(price)
+        elif existing:
+            price_display = existing["price_display"]
+        else:
+            price_display = ""
+
+        description = str(
+            item.get("description") if item.get("description") is not None else (existing["description"] if existing else "")
+        ).strip()
+
+        raw_script = item.get("base_script")
+        if raw_script is not None and str(raw_script).strip():
+            base_script = str(raw_script).strip()
+        elif existing and raw_script is None and existing["base_script"]:
+            base_script = existing["base_script"]
+        else:
+            base_script = _build_default_script(code, name, brand, price_display, description)
+
+        action_audiotype = int(
+            item.get("action_audiotype")
+            if item.get("action_audiotype") is not None
+            else (existing["action_audiotype"] if existing else 4)
+        )
+        if item.get("sort_order") is not None:
+            sort_order = int(item["sort_order"])
+        elif existing is not None:
+            sort_order = int(existing["sort_order"])
+        else:
+            max_sort = conn.execute("SELECT COALESCE(MAX(sort_order), 0) FROM products").fetchone()[0]
+            sort_order = int(max_sort) + 1
+
+        if "is_active" in item and item["is_active"] is not None:
+            is_active = 1 if bool(item["is_active"]) else 0
+        elif existing is not None:
+            is_active = int(existing["is_active"])
+        else:
+            is_active = 1
+
+        now = _now()
+        if existing is None:
+            conn.execute(
+                "INSERT INTO products "
+                "(code, name, brand, price, price_display, description, base_script, "
+                "action_audiotype, sort_order, is_active, created_at, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (code, name, brand, price, price_display, description, base_script,
+                 action_audiotype, sort_order, is_active, now, now),
+            )
+        else:
+            conn.execute(
+                "UPDATE products SET name=?, brand=?, price=?, price_display=?, description=?, "
+                "base_script=?, action_audiotype=?, sort_order=?, is_active=?, updated_at=? "
+                "WHERE code=?",
+                (name, brand, price, price_display, description, base_script,
+                 action_audiotype, sort_order, is_active, now, code),
+            )
+        conn.commit()
+        row = conn.execute(
+            "SELECT code, name, brand, price, price_display, description, base_script, "
+            "action_audiotype, sort_order, is_active, created_at, updated_at "
+            "FROM products WHERE code=?",
+            (code,),
+        ).fetchone()
+        return _row_to_product(row)
+    finally:
+        conn.close()
+
+
+def bulk_upsert_products(items: list[dict], replace_all: bool = False, db_path=None) -> list[dict]:
+    """Insert or update multiple products; optionally clear existing catalog first."""
+    if replace_all:
+        conn = _connect(db_path)
+        try:
+            conn.execute("DELETE FROM products")
+            conn.commit()
+        finally:
+            conn.close()
+    saved = []
+    for item in items:
+        saved.append(upsert_product(item, db_path=db_path))
+    return saved
+
+
+def delete_product(code: str, db_path=None):
+    """Delete a product by code; returns the deleted record or None."""
+    target = str(code or "").strip()
+    if not target:
+        return None
+    conn = _connect(db_path)
+    try:
+        row = conn.execute(
+            "SELECT code, name, brand, price, price_display, description, base_script, "
+            "action_audiotype, sort_order, is_active, created_at, updated_at "
+            "FROM products WHERE code=?",
+            (target,),
+        ).fetchone()
+        if row is None:
+            return None
+        conn.execute("DELETE FROM products WHERE code=?", (target,))
+        conn.commit()
+        return _row_to_product(row)
     finally:
         conn.close()

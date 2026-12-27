@@ -81,6 +81,19 @@ def build_avatar_session(sessionid:str, params:dict)->BaseAvatar:
     opt_this.avatar_id = avatar_id
     ref_audio = params.get('refaudio','') # Voice timbre
     ref_text = params.get('reftext','')
+    if params.get('transport'):
+        opt_this.transport = str(params['transport']).strip()
+    if params.get('push_url'):
+        opt_this.push_url = str(params['push_url']).strip()
+    if params.get('bitrate'):
+        try:
+            opt_this.bitrate = int(params['bitrate'])
+        except (TypeError, ValueError):
+            pass
+    if params.get('tts'):
+        opt_this.tts = str(params['tts']).strip()
+    if params.get('tts_server'):
+        opt_this.TTS_SERVER = str(params['tts_server']).strip()
     if (avatar_id and avatar_id != opt.avatar_id):
         # Avoid reloading if already cached globally
         if avatar_id not in global_avatars:
@@ -182,16 +195,21 @@ def main():
     rtc_manager = RTCManager(opt)
     # share avatar_sessions (RTCManager handles it but routes.py expects it)
 
-    # Virtual camera or RTMP mode: start background render thread
-    if opt.transport == 'virtualcam' or opt.transport == 'rtmp':
+    # Virtual camera mode: start background render thread immediately.
+    # RTMP mode is now on-demand via POST /api/rtmp/start (set RTMP_AUTOSTART=1 to auto-push on startup).
+    if opt.transport == 'virtualcam' or (opt.transport == 'rtmp' and os.getenv('RTMP_AUTOSTART', '0') == '1'):
         thread_quit = Event()
         params = {}
-        # session 0 for virtualcam
+        # session 0 for virtualcam / autostart rtmp
         session_manager.add_session('0', build_avatar_session('0', params))
         rendthrd = Thread(target=session_manager.get_session('0').render, args=(thread_quit,))
         rendthrd.start()
         if opt.transport == 'virtualcam':
             logger.info("[VirtualCam] Virtual camera output enabled - digital human will be rendered to virtual camera")
+        else:
+            logger.info("[RTMP] Autostart enabled (RTMP_AUTOSTART=1), pushing session 0 to %s", opt.push_url)
+    elif opt.transport == 'rtmp':
+        logger.info("[RTMP] On-demand mode ready — call POST /api/rtmp/start to create an RTMP stream")
 
     #############################################################################
     appasync = web.Application(client_max_size=1024**2*100)

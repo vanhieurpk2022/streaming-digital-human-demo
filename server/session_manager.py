@@ -88,6 +88,11 @@ class SessionManager:
         
     def remove_session(self, sessionid: str):
         """Destroy session resources: set quit_event to cascade-stop render/inference/frame/TTS threads"""
+        try:
+            from server.playback_track import playback_track_manager
+            playback_track_manager.stop_track(sessionid, interrupt=False)
+        except Exception:
+            pass
         if sessionid in self.sessions:
             logger.info(f"Removing session {sessionid}")
             avatar_session = self.sessions.pop(sessionid, None)

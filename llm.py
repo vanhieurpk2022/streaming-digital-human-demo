@@ -1,7 +1,7 @@
 import re
 import time
 import os
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 from dotenv import load_dotenv
 if TYPE_CHECKING:
     from avatars.base_avatar import BaseAvatar
@@ -312,4 +312,87 @@ def paraphrase_product_script(product: dict, opt, temperature: float = 0.4) -> d
         "script": base_script,
         "used_fallback": True,
         "temperature": temp,
+    }
+
+
+def generate_comment_reply(
+    comment_text: str,
+    opt,
+    username: str = "",
+    products: Optional[list[dict]] = None,
+    current_product: Optional[dict] = None,
+    avatar_id: str = "",
+) -> dict:
+    """Generate a concise, grounded Vietnamese reply + action tag for a livestream viewer comment.
+    Returns: {"text": str, "tag": str, "audiotype": int | None, "used_fallback": bool}
+    """
+    _, _, tag_map, strip_tag_re = _build_action_context(avatar_id)
+    catalog_lines = []
+    for p in (products or []):
+        catalog_lines.append(
+            f"- Mã {p.get('code')}: {p.get('name')} ({p.get('brand')}) — Giá {p.get('price_display')}. "
+            f"Mô tả: {p.get('description')}"
+        )
+    catalog_str = "\n".join(catalog_lines)
+    current_str = ""
+    if current_product:
+        current_str = (
+            f"Sản phẩm vừa giới thiệu: Mã {current_product.get('code')} - "
+            f"{current_product.get('name')} ({current_product.get('price_display')})."
+        )
+
+    system_prompt = (
+        "Bạn là MC livestream bán hàng tiếng Việt chuyên nghiệp, thân thiện.\n"
+        "Hãy trả lời ngắn gọn (1-3 câu văn nói tự nhiên) bình luận của khách xem livestream.\n"
+        "BẮT BUỘC mở đầu bằng đúng 1 tag hành động: [WAVE] (chào/tạm biệt), [NOD] (đồng ý/xác nhận/khen), "
+        "[EXPLAIN] (tư vấn/báo giá/giải thích sản phẩm), hoặc [NONE].\n"
+        "Chỉ dùng đúng thông tin giá, mã sản phẩm và mô tả dưới đây, không bịa thêm khuyến mãi, "
+        "không lẫn chữ Hán, không dùng markdown hay emoji.\n"
+    )
+    if current_str:
+        system_prompt += f"\n{current_str}\n"
+    if catalog_str:
+        system_prompt += f"\nDanh sách sản phẩm đang bán:\n{catalog_str}\n"
+
+    viewer_prefix = f"Khách {username}" if username else "Khách"
+    user_prompt = f"{viewer_prefix} bình luận: {comment_text}"
+
+    try:
+        client = _llm_client(opt)
+        model = _llm_model(opt)
+        completion = client.chat.completions.create(
+            model=model,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            temperature=0.35,
+            max_tokens=220,
+        )
+        raw = (completion.choices[0].message.content or "").strip()
+        tag = "EXPLAIN"
+        audiotype = tag_map.get("EXPLAIN", 4)
+        m = _ACTION_TAG_RE.match(raw)
+        if m:
+            tag = m.group(1).upper()
+            audiotype = tag_map.get(tag)
+            raw = raw[m.end():]
+        cleaned = strip_tag_re.sub("", raw).strip().strip('"').strip("'").replace("*", "")
+        if cleaned:
+            return {
+                "text": cleaned,
+                "tag": tag,
+                "audiotype": audiotype,
+                "used_fallback": False,
+            }
+    except Exception as e:
+        logger.warning(f"generate_comment_reply LLM failed, using fallback reply: {e}")
+
+    greet = f"Cảm ơn {username} đã bình luận ạ! " if username else "Cảm ơn anh chị đã bình luận ạ! "
+    fallback_text = f"{greet}Shop đã ghi nhận câu hỏi của mình và sẽ hỗ trợ tư vấn chi tiết ngay nhé!"
+    return {
+        "text": fallback_text,
+        "tag": "NOD",
+        "audiotype": tag_map.get("NOD", 2),
+        "used_fallback": True,
     }

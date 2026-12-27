@@ -95,14 +95,28 @@ SAMPLE_PRODUCTS: list[dict] = [
 ]
 
 
-def get_sample_products() -> list[dict]:
-    """Return a shallow copy of the sample product catalog."""
+def get_sample_products(active_only: bool = True) -> list[dict]:
+    """Return products from SQLite store (admin_db) when initialized, else fallback to SAMPLE_PRODUCTS."""
+    try:
+        from server import admin_db
+        if admin_db.is_db_initialized():
+            return admin_db.list_products(active_only=active_only)
+    except Exception:
+        pass
     return [dict(p) for p in SAMPLE_PRODUCTS]
 
 
 def get_product_by_code(code: str) -> Optional[dict]:
-    """Find a product by its code (e.g. '001')."""
+    """Find a product by its code (e.g. '001') from SQLite store, with fallback to SAMPLE_PRODUCTS."""
     target = str(code or "").strip()
+    if not target:
+        return None
+    try:
+        from server import admin_db
+        if admin_db.is_db_initialized():
+            return admin_db.get_product(target)
+    except Exception:
+        pass
     for p in SAMPLE_PRODUCTS:
         if p["code"] == target:
             return dict(p)
